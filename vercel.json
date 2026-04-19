@@ -9,23 +9,5 @@
       "source": "/(.*)",
       "destination": "/index.html"
     }
-  ],
-  "env": {
-    "VITE_GEMINI_API_KEY": "@gemini_api_key",
-    "VITE_GITHUB_TOKEN": "@github_token",
-    "VITE_GITHUB_OWNER": "@github_owner",
-    "VITE_GITHUB_REPO": "@github_repo",
-    "VITE_GITHUB_BRANCH": "@github_branch"
-  },
-  "headers": [
-    {
-      "source": "/assets/(.*)",
-      "headers": [
-        {
-          "key": "Cache-Control",
-          "value": "public, max-age=31536000, immutable"
-        }
-      ]
-    }
   ]
 }
