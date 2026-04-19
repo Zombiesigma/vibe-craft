@@ -45,6 +45,7 @@ import {
   VolumeX,
   FolderPlus,
   Github,
+  SplitSquareVertical,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import Editor from '@monaco-editor/react';
@@ -104,11 +105,15 @@ export default function EditorPage() {
   const [sidebarTab, setSidebarTab] = useState<'files' | 'search' | 'git' | 'settings'>('files');
   const [livePreview, setLivePreview] = useState(false);
   const [isDeploying, setIsDeploying] = useState(false);
-  const [autoSyncGit, setAutoSyncGit] = useState(true); // Auto commit ke GitHub
+  const [autoSyncGit, setAutoSyncGit] = useState(true);
+  const [splitEditor, setSplitEditor] = useState(false);
+  const [secondaryFile, setSecondaryFile] = useState<string | null>(null);
+  const [aiModel, setAiModel] = useState<'gemini' | 'claude' | 'gpt-4'>('gemini');
 
   // --- State Data & AI ---
   const [files, setFiles] = useState<FileNode[]>([]);
   const [activeFile, setActiveFile] = useState<string>('');
+  const [openTabs, setOpenTabs] = useState<string[]>([]);
   const [baseFiles, setBaseFiles] = useState<FileNode[]>([]);
   const [pendingChanges, setPendingChanges] = useState<{ name: string; content: string }[]>([]);
   const [autoApply, setAutoApply] = useState(false);
@@ -118,6 +123,7 @@ export default function EditorPage() {
   const [newItemName, setNewItemName] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<FileNode[]>([]);
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set(['/']));
 
   // --- State Chat AI ---
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
@@ -140,12 +146,18 @@ export default function EditorPage() {
   const xtermRef = useRef<Terminal | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const editorRef = useRef<any>(null);
+  const secondaryEditorRef = useRef<any>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // --- File saat ini (memoized) ---
   const currentFile = useMemo(
     () => files.find((f) => f.name === activeFile) || files[0] || { name: 'App.tsx', content: '', language: 'typescript' },
     [files, activeFile]
+  );
+
+  const secondaryFileData = useMemo(
+    () => (secondaryFile ? files.find((f) => f.name === secondaryFile) : null),
+    [files, secondaryFile]
   );
 
   // --- Firebase: Load project files ---
@@ -159,7 +171,11 @@ export default function EditorPage() {
           if (data.files) {
             setFiles(data.files);
             if (baseFiles.length === 0) setBaseFiles(data.files);
-            if (!activeFile && data.files.length > 0) setActiveFile(data.files[0].name);
+            if (data.files.length > 0) {
+              const firstFile = data.files[0].name;
+              setActiveFile(firstFile);
+              setOpenTabs([firstFile]);
+            }
           }
         }
       },
@@ -199,7 +215,6 @@ export default function EditorPage() {
       }
 
       try {
-        // Dapatkan referensi branch terbaru
         const { data: refData } = await octokit.git.getRef({
           owner: GITHUB_OWNER,
           repo: GITHUB_REPO,
@@ -207,7 +222,6 @@ export default function EditorPage() {
         });
         const latestCommitSha = refData.object.sha;
 
-        // Dapatkan tree dari commit terbaru
         const { data: commitData } = await octokit.git.getCommit({
           owner: GITHUB_OWNER,
           repo: GITHUB_REPO,
@@ -215,10 +229,8 @@ export default function EditorPage() {
         });
         const baseTreeSha = commitData.tree.sha;
 
-        // Buat blob untuk setiap file
         const treeItems = await Promise.all(
           filesToCommit.map(async (file) => {
-            // Buat blob
             const { data: blobData } = await octokit.git.createBlob({
               owner: GITHUB_OWNER,
               repo: GITHUB_REPO,
@@ -234,7 +246,6 @@ export default function EditorPage() {
           })
         );
 
-        // Buat tree baru
         const { data: newTree } = await octokit.git.createTree({
           owner: GITHUB_OWNER,
           repo: GITHUB_REPO,
@@ -242,7 +253,6 @@ export default function EditorPage() {
           tree: treeItems,
         });
 
-        // Buat commit baru
         const { data: newCommit } = await octokit.git.createCommit({
           owner: GITHUB_OWNER,
           repo: GITHUB_REPO,
@@ -251,7 +261,6 @@ export default function EditorPage() {
           parents: [latestCommitSha],
         });
 
-        // Update referensi branch
         await octokit.git.updateRef({
           owner: GITHUB_OWNER,
           repo: GITHUB_REPO,
@@ -268,7 +277,7 @@ export default function EditorPage() {
             timestamp: new Date(),
           },
         ]);
-      } catch (error) {
+      } catch (error: any) {
         console.error('GitHub push error:', error);
         setChatMessages((prev) => [
           ...prev,
@@ -283,23 +292,57 @@ export default function EditorPage() {
     []
   );
 
-  // --- Handler perubahan editor dengan auto-sync GitHub ---
-  const handleEditorChange = (val: string | undefined) => {
-    if (val === undefined || !activeFile) return;
-    const next = files.map((f) => (f.name === activeFile ? { ...f, content: val } : f));
+  // --- Handler perubahan editor ---
+  const handleEditorChange = (val: string | undefined, fileName: string) => {
+    if (val === undefined) return;
+    const next = files.map((f) => (f.name === fileName ? { ...f, content: val } : f));
     setFiles(next);
     persistToFirebase(next);
 
     if (autoSyncGit) {
-      // Debounce push untuk menghindari terlalu banyak request
       const timeoutId = setTimeout(() => {
-        const changedFile = next.find((f) => f.name === activeFile);
+        const changedFile = next.find((f) => f.name === fileName);
         if (changedFile) {
-          pushToGitHub([changedFile], `Update ${activeFile}`);
+          pushToGitHub([changedFile], `Update ${fileName}`);
         }
       }, 2000);
       return () => clearTimeout(timeoutId);
     }
+  };
+
+  // --- Buka file (tab) ---
+  const openFile = useCallback((fileName: string, asSecondary: boolean = false) => {
+    if (asSecondary) {
+      setSecondaryFile(fileName);
+    } else {
+      setActiveFile(fileName);
+      setOpenTabs((prev) => (prev.includes(fileName) ? prev : [...prev, fileName]));
+    }
+  }, []);
+
+  // --- Tutup tab (tidak menghapus file) ---
+  const closeTab = useCallback((fileName: string) => {
+    setOpenTabs((prev) => prev.filter((t) => t !== fileName));
+    if (activeFile === fileName) {
+      const remaining = openTabs.filter((t) => t !== fileName);
+      setActiveFile(remaining.length > 0 ? remaining[remaining.length - 1] : '');
+    }
+    if (secondaryFile === fileName) {
+      setSecondaryFile(null);
+    }
+  }, [activeFile, openTabs]);
+
+  // --- Toggle folder expand/collapse ---
+  const toggleFolder = (path: string) => {
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) {
+        next.delete(path);
+      } else {
+        next.add(path);
+      }
+      return next;
+    });
   };
 
   // --- Buat file baru ---
@@ -317,7 +360,7 @@ export default function EditorPage() {
       : 'plaintext';
     const next = [...files, { name, content: '', language: lang }];
     setFiles(next);
-    setActiveFile(name);
+    openFile(name);
     persistToFirebase(next);
     setIsCreatingFile(false);
     setNewItemName('');
@@ -327,12 +370,11 @@ export default function EditorPage() {
     }
   };
 
-  // --- Buat folder baru (dengan .gitkeep) ---
+  // --- Buat folder baru ---
   const handleCreateFolder = () => {
     if (!newItemName.trim()) return;
-    const folderPath = newItemName.trim().replace(/\/$/, ''); // Hapus trailing slash
+    const folderPath = newItemName.trim().replace(/\/$/, '');
     const gitkeepPath = `${folderPath}/.gitkeep`;
-    // Cek apakah folder sudah ada (ada file dengan prefix folderPath/)
     const folderExists = files.some((f) => f.name.startsWith(folderPath + '/'));
     if (folderExists) {
       alert('Folder already exists');
@@ -344,6 +386,10 @@ export default function EditorPage() {
     setIsCreatingFolder(false);
     setNewItemName('');
 
+    // Expand parent folder
+    const parentPath = folderPath.substring(0, folderPath.lastIndexOf('/')) || '/';
+    setExpandedFolders((prev) => new Set(prev).add(parentPath));
+
     if (autoSyncGit) {
       pushToGitHub([{ name: gitkeepPath, content: '', language: 'plaintext' }], `Create folder ${folderPath}`);
     }
@@ -353,34 +399,31 @@ export default function EditorPage() {
   const handleDeleteItem = (itemName: string, isFolder: boolean = false) => {
     let next: FileNode[];
     if (isFolder) {
-      // Hapus semua file yang berada di dalam folder (termasuk subfolder)
       next = files.filter((f) => !f.name.startsWith(itemName + '/'));
     } else {
       next = files.filter((f) => f.name !== itemName);
     }
     setFiles(next);
-    if (activeFile === itemName || (isFolder && activeFile.startsWith(itemName + '/'))) {
-      setActiveFile(next.length > 0 ? next[0].name : '');
+    // Tutup tab yang terkait
+    if (isFolder) {
+      setOpenTabs((prev) => prev.filter((t) => !t.startsWith(itemName + '/')));
+      if (activeFile.startsWith(itemName + '/')) {
+        setActiveFile(next.length > 0 ? next[0].name : '');
+      }
+      if (secondaryFile?.startsWith(itemName + '/')) {
+        setSecondaryFile(null);
+      }
+    } else {
+      closeTab(itemName);
     }
     persistToFirebase(next);
 
     if (autoSyncGit) {
-      // Untuk penghapusan di GitHub, kita perlu membuat commit yang menghapus file.
-      // Sayangnya GitHub API tidak mendukung penghapusan langsung via tree tanpa menyertakan file.
-      // Kita bisa membuat tree baru dengan semua file kecuali yang dihapus.
-      // Untuk sederhana, kita push semua file yang tersisa.
       pushToGitHub(next, `Delete ${isFolder ? 'folder' : 'file'} ${itemName}`);
     }
   };
 
-  // --- Tutup tab file (tombol X) ---
-  const handleCloseTab = (fileName: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (files.length <= 1) return; // Jangan hapus file terakhir
-    handleDeleteItem(fileName);
-  };
-
-  // --- Upload file (multiple) ---
+  // --- Upload file ---
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const uploadedFiles = e.target.files;
     if (!uploadedFiles) return;
@@ -404,7 +447,7 @@ export default function EditorPage() {
     newFiles.forEach((f) => fileMap.set(f.name, f));
     const next = Array.from(fileMap.values());
     setFiles(next);
-    if (!activeFile && next.length > 0) setActiveFile(next[0].name);
+    if (!activeFile && next.length > 0) openFile(next[0].name);
     persistToFirebase(next);
     if (fileInputRef.current) fileInputRef.current.value = '';
 
@@ -456,34 +499,33 @@ export default function EditorPage() {
     }
   };
 
-  // --- Struktur folder untuk Explorer (termasuk folder virtual) ---
+  // --- Struktur folder untuk Explorer ---
   const getExplorerTree = () => {
-    const tree: Record<string, { files: FileNode[]; subfolders: Set<string> }> = { '/': { files: [], subfolders: new Set() } };
-    
+    const tree: Record<string, { files: FileNode[]; subfolders: Set<string> }> = {
+      '/': { files: [], subfolders: new Set() },
+    };
     files.forEach((f) => {
       const parts = f.name.split('/');
       if (parts.length === 1) {
         tree['/'].files.push(f);
       } else {
-        // Tambahkan folder hierarchy
         let currentPath = '';
         for (let i = 0; i < parts.length - 1; i++) {
           const parentPath = currentPath || '/';
           const folderName = parts[i];
           const fullFolderPath = currentPath ? `${currentPath}/${folderName}` : folderName;
-          
+
           if (!tree[parentPath]) {
             tree[parentPath] = { files: [], subfolders: new Set() };
           }
           tree[parentPath].subfolders.add(fullFolderPath);
-          
+
           if (!tree[fullFolderPath]) {
             tree[fullFolderPath] = { files: [], subfolders: new Set() };
           }
-          
+
           currentPath = fullFolderPath;
         }
-        // Tambahkan file ke folder terakhir
         const folderPath = parts.slice(0, -1).join('/') || '/';
         if (!tree[folderPath]) {
           tree[folderPath] = { files: [], subfolders: new Set() };
@@ -491,7 +533,6 @@ export default function EditorPage() {
         tree[folderPath].files.push(f);
       }
     });
-    
     return tree;
   };
 
@@ -567,7 +608,10 @@ export default function EditorPage() {
     setPendingChanges([]);
 
     if (autoSyncGit) {
-      pushToGitHub(changes.map(c => ({ ...c, language: 'plaintext' })), 'Apply AI suggested changes');
+      pushToGitHub(
+        changes.map((c) => ({ ...c, language: 'plaintext' })),
+        'Apply AI suggested changes'
+      );
     }
   };
 
@@ -579,7 +623,8 @@ export default function EditorPage() {
     setInputMessage('');
     setIsProcessingAI(true);
     try {
-      const suggestion = await generateCodeSuggestion(currentFile.content, q);
+      // Panggil service dengan parameter model
+      const suggestion = await generateCodeSuggestion(currentFile.content, q, aiModel);
       const changes = parseAIChanges(suggestion);
       setChatMessages((prev) => [
         ...prev,
@@ -622,7 +667,7 @@ export default function EditorPage() {
           ...prev,
           { role: 'user', content: `Explain this fragment:\n\`\`\`\n${selectedText}\n\`\`\``, timestamp: new Date() },
         ]);
-        const explanation = await explainCode(selectedText);
+        const explanation = await explainCode(selectedText, aiModel);
         setChatMessages((prev) => [
           ...prev,
           { role: 'assistant', content: explanation || 'Neural failure: Unable to parse logic.', timestamp: new Date() },
@@ -632,7 +677,7 @@ export default function EditorPage() {
           ...prev,
           { role: 'user', content: `Optimize this segment:\n\`\`\`\n${selectedText}\n\`\`\``, timestamp: new Date() },
         ]);
-        const refactored = await generateRefactor(selectedText, currentFile.content);
+        const refactored = await generateRefactor(selectedText, currentFile.content, aiModel);
         if (refactored) {
           const codeOnly = refactored.replace(/```[\w]*\n/, '').replace(/```$/, '');
           const changes = [{ name: activeFile, content: codeOnly }];
@@ -702,7 +747,8 @@ export default function EditorPage() {
     setTimeout(() => fitAddon.fit(), 100);
     xtermRef.current = term;
 
-    socketRef.current = io();
+    // Koneksi ke server terminal (sesuaikan port)
+    socketRef.current = io('http://localhost:3001');
     socketRef.current.emit('join-project', projectId);
 
     socketRef.current.on('terminal-output', (data) => term.write(data));
@@ -735,6 +781,7 @@ export default function EditorPage() {
     const observer = new ResizeObserver(() => {
       if (terminalRef.current && terminalRef.current.clientWidth > 0) {
         fitAddon.fit();
+        socketRef.current?.emit('resize', { cols: term.cols, rows: term.rows });
       }
     });
     observer.observe(terminalRef.current);
@@ -746,7 +793,7 @@ export default function EditorPage() {
     };
   }, [projectId, terminalVisible]);
 
-  // --- Render Komponen Folder Tree secara rekursif ---
+  // --- Render Folder Tree (Collapsible) ---
   const renderFolderTree = (path: string, level: number = 0) => {
     const tree = getExplorerTree();
     const node = tree[path];
@@ -754,19 +801,28 @@ export default function EditorPage() {
 
     const folderName = path === '/' ? 'Root' : path.split('/').pop() || '';
     const subfolders = Array.from(node.subfolders).sort();
-    const filesInFolder = node.files.filter(f => !f.name.endsWith('/.gitkeep')); // Sembunyikan .gitkeep dari tampilan
+    const filesInFolder = node.files.filter((f) => !f.name.endsWith('/.gitkeep'));
+    const isExpanded = expandedFolders.has(path);
 
     return (
-      <div key={path} className="space-y-0.5">
+      <div key={path}>
         {path !== '/' && (
           <div
-            className="flex items-center px-2 py-1 text-[11px] font-bold text-[#bbbbbb] uppercase tracking-wider group"
+            className="flex items-center px-2 py-1 text-[11px] font-bold text-[#bbbbbb] uppercase tracking-wider group cursor-pointer"
             style={{ paddingLeft: `${level * 16 + 8}px` }}
+            onClick={() => toggleFolder(path)}
           >
-            <FolderOpen className="w-3.5 h-3.5 mr-1 text-[#dcb67a]" />
+            {isExpanded ? (
+              <FolderOpen className="w-3.5 h-3.5 mr-1 text-[#dcb67a]" />
+            ) : (
+              <Folder className="w-3.5 h-3.5 mr-1 text-[#dcb67a]" />
+            )}
             <span className="truncate">{folderName}</span>
             <button
-              onClick={() => handleDeleteItem(path, true)}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleDeleteItem(path, true);
+              }}
               className="ml-auto p-0.5 opacity-0 group-hover:opacity-100 hover:bg-[#3e3e42] rounded transition-all"
               title="Delete folder"
             >
@@ -774,30 +830,36 @@ export default function EditorPage() {
             </button>
           </div>
         )}
-        {subfolders.map((subfolder) => renderFolderTree(subfolder, level + 1))}
-        {filesInFolder.map((file) => (
-          <button
-            key={file.name}
-            onClick={() => setActiveFile(file.name)}
-            className={cn(
-              'w-full flex items-center px-2 py-0.5 space-x-2 text-[13px] transition-colors group',
-              activeFile === file.name ? 'bg-[#37373d] text-white' : 'text-[#cccccc] hover:bg-[#2a2d2e]'
-            )}
-            style={{ paddingLeft: `${level * 16 + 24}px` }}
-          >
-            <Code2 className={cn('w-3.5 h-3.5', activeFile === file.name ? 'text-[#4fc1ff]' : 'text-[#cccccc]')} />
-            <span className="truncate flex-1 text-left">{file.name.split('/').pop()}</span>
-            {files.length > 1 && (
-              <Trash2
-                className="w-3 h-3 opacity-0 group-hover:opacity-100 hover:text-red-500 transition-opacity"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleDeleteItem(file.name);
+        {isExpanded && (
+          <>
+            {subfolders.map((subfolder) => renderFolderTree(subfolder, level + 1))}
+            {filesInFolder.map((file) => (
+              <button
+                key={file.name}
+                onClick={() => openFile(file.name)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  openFile(file.name, true);
                 }}
-              />
-            )}
-          </button>
-        ))}
+                className={cn(
+                  'w-full flex items-center px-2 py-0.5 space-x-2 text-[13px] transition-colors group',
+                  activeFile === file.name ? 'bg-[#37373d] text-white' : 'text-[#cccccc] hover:bg-[#2a2d2e]'
+                )}
+                style={{ paddingLeft: `${level * 16 + 24}px` }}
+              >
+                <Code2 className={cn('w-3.5 h-3.5', activeFile === file.name ? 'text-[#4fc1ff]' : 'text-[#cccccc]')} />
+                <span className="truncate flex-1 text-left">{file.name.split('/').pop()}</span>
+                <Trash2
+                  className="w-3 h-3 opacity-0 group-hover:opacity-100 hover:text-red-500 transition-opacity"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleDeleteItem(file.name);
+                  }}
+                />
+              </button>
+            ))}
+          </>
+        )}
       </div>
     );
   };
@@ -911,9 +973,7 @@ export default function EditorPage() {
             </header>
             <div className="flex-1 overflow-y-auto custom-scrollbar">
               {sidebarTab === 'files' ? (
-                <div className="py-2">
-                  {renderFolderTree('/')}
-                </div>
+                <div className="py-2">{renderFolderTree('/')}</div>
               ) : sidebarTab === 'search' ? (
                 <div className="p-4 space-y-4">
                   <div className="relative">
@@ -932,7 +992,7 @@ export default function EditorPage() {
                         <button
                           key={file.name}
                           onClick={() => {
-                            setActiveFile(file.name);
+                            openFile(file.name);
                             setSidebarTab('files');
                           }}
                           className="w-full text-left p-2 rounded hover:bg-[#2a2d2e] text-[13px]"
@@ -1056,31 +1116,47 @@ export default function EditorPage() {
                   <PanelLeft className="w-4 h-4" />
                 </button>
               )}
-              {files.map((f) => (
-                <button
-                  key={f.name}
-                  onClick={() => setActiveFile(f.name)}
-                  className={cn(
-                    'h-full px-3 flex items-center space-x-2 text-[12px] border-r border-[#2b2b2b] min-w-[120px] max-w-[200px] transition-all relative group',
-                    activeFile === f.name
-                      ? 'bg-[#1e1e1e] text-white'
-                      : 'bg-[#2d2d2d] text-[#969696] hover:bg-[#2b2b2b]'
-                  )}
-                >
-                  {activeFile === f.name && <div className="absolute top-0 left-0 w-full h-[1px] bg-[#007acc]" />}
-                  <Code2 className="w-3.5 h-3.5 text-[#4fc1ff]" />
-                  <span className="truncate flex-1 text-left">{f.name.split('/').pop()}</span>
-                  {files.length > 1 && (
+              {openTabs.map((fileName) => {
+                const file = files.find((f) => f.name === fileName);
+                if (!file) return null;
+                return (
+                  <button
+                    key={fileName}
+                    onClick={() => setActiveFile(fileName)}
+                    className={cn(
+                      'h-full px-3 flex items-center space-x-2 text-[12px] border-r border-[#2b2b2b] min-w-[120px] max-w-[200px] transition-all relative group',
+                      activeFile === fileName
+                        ? 'bg-[#1e1e1e] text-white'
+                        : 'bg-[#2d2d2d] text-[#969696] hover:bg-[#2b2b2b]'
+                    )}
+                  >
+                    {activeFile === fileName && <div className="absolute top-0 left-0 w-full h-[1px] bg-[#007acc]" />}
+                    <Code2 className="w-3.5 h-3.5 text-[#4fc1ff]" />
+                    <span className="truncate flex-1 text-left">{fileName.split('/').pop()}</span>
                     <X
                       className="w-3 h-3 hover:bg-[#3e3e42] rounded transition-colors ml-1 p-0.5"
-                      onClick={(e) => handleCloseTab(f.name, e)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        closeTab(fileName);
+                      }}
                     />
-                  )}
-                </button>
-              ))}
+                  </button>
+                );
+              })}
             </div>
 
             <div className="flex items-center space-x-2 pr-2">
+              {/* Split Editor Toggle */}
+              <button
+                onClick={() => setSplitEditor(!splitEditor)}
+                className={cn(
+                  'p-1.5 rounded hover:bg-[#3a3d41] transition-colors',
+                  splitEditor ? 'text-[#4fc1ff]' : 'text-[#cccccc]'
+                )}
+                title="Split Editor"
+              >
+                <SplitSquareVertical className="w-4 h-4" />
+              </button>
               <button
                 onClick={() => setLivePreview(!livePreview)}
                 className={cn(
@@ -1107,6 +1183,18 @@ export default function EditorPage() {
                 Refine
               </button>
               <div className="w-[1px] h-4 bg-[#2b2b2b]" />
+
+              {/* AI Model Selector */}
+              <select
+                value={aiModel}
+                onChange={(e) => setAiModel(e.target.value as any)}
+                className="bg-[#1e1e1e] border border-[#2b2b2b] rounded px-2 py-0.5 text-[11px] text-white focus:outline-none focus:border-[#007acc]"
+              >
+                <option value="gemini">Gemini</option>
+                <option value="claude">Claude</option>
+                <option value="gpt-4">GPT-4</option>
+              </select>
+
               <button
                 onClick={handleDeploy}
                 disabled={isDeploying}
@@ -1131,34 +1219,101 @@ export default function EditorPage() {
           <PanelGroup direction="horizontal">
             <Panel className="flex flex-col">
               <PanelGroup direction="vertical">
-                {/* Monaco Editor Container */}
+                {/* Editor Area (Single or Split) */}
                 <Panel defaultSize={70} minSize={20} className="relative group">
-                  <Editor
-                    height="100%"
-                    theme="vs-dark"
-                    onMount={(editor) => {
-                      editorRef.current = editor;
-                      editor.focus();
-                    }}
-                    path={activeFile}
-                    language={currentFile.language}
-                    value={currentFile.content}
-                    onChange={handleEditorChange}
-                    options={{
-                      fontSize: 15,
-                      automaticLayout: true,
-                      fontFamily: '"JetBrains Mono", monospace',
-                      minimap: { enabled: false },
-                      scrollBeyondLastLine: false,
-                      smoothScrolling: true,
-                      padding: { top: 20 },
-                      lineNumbersMinChars: 3,
-                      cursorSmoothCaretAnimation: 'on',
-                      mouseWheelZoom: true,
-                      contextmenu: false,
-                      fixedOverflowWidgets: true,
-                    }}
-                  />
+                  {splitEditor ? (
+                    <PanelGroup direction="horizontal">
+                      <Panel defaultSize={50} minSize={20}>
+                        <Editor
+                          height="100%"
+                          theme="vs-dark"
+                          onMount={(editor) => {
+                            editorRef.current = editor;
+                            editor.focus();
+                          }}
+                          path={activeFile}
+                          language={currentFile.language}
+                          value={currentFile.content}
+                          onChange={(val) => handleEditorChange(val, activeFile)}
+                          options={{
+                            fontSize: 15,
+                            automaticLayout: true,
+                            fontFamily: '"JetBrains Mono", monospace',
+                            minimap: { enabled: false },
+                            scrollBeyondLastLine: false,
+                            smoothScrolling: true,
+                            padding: { top: 20 },
+                            lineNumbersMinChars: 3,
+                            cursorSmoothCaretAnimation: 'on',
+                            mouseWheelZoom: true,
+                            contextmenu: false,
+                            fixedOverflowWidgets: true,
+                          }}
+                        />
+                      </Panel>
+                      <PanelResizeHandle className="w-[1px] bg-white/10 hover:bg-accent/50 transition-colors" />
+                      <Panel defaultSize={50} minSize={20}>
+                        {secondaryFileData ? (
+                          <Editor
+                            height="100%"
+                            theme="vs-dark"
+                            onMount={(editor) => {
+                              secondaryEditorRef.current = editor;
+                            }}
+                            path={secondaryFileData.name}
+                            language={secondaryFileData.language}
+                            value={secondaryFileData.content}
+                            onChange={(val) => handleEditorChange(val, secondaryFileData.name)}
+                            options={{
+                              fontSize: 15,
+                              automaticLayout: true,
+                              fontFamily: '"JetBrains Mono", monospace',
+                              minimap: { enabled: false },
+                              scrollBeyondLastLine: false,
+                              smoothScrolling: true,
+                              padding: { top: 20 },
+                              lineNumbersMinChars: 3,
+                              cursorSmoothCaretAnimation: 'on',
+                              mouseWheelZoom: true,
+                              contextmenu: false,
+                              fixedOverflowWidgets: true,
+                            }}
+                          />
+                        ) : (
+                          <div className="flex items-center justify-center h-full text-[#858585] text-sm">
+                            Right-click on a file in explorer to open here
+                          </div>
+                        )}
+                      </Panel>
+                    </PanelGroup>
+                  ) : (
+                    <Editor
+                      height="100%"
+                      theme="vs-dark"
+                      onMount={(editor) => {
+                        editorRef.current = editor;
+                        editor.focus();
+                      }}
+                      path={activeFile}
+                      language={currentFile.language}
+                      value={currentFile.content}
+                      onChange={(val) => handleEditorChange(val, activeFile)}
+                      options={{
+                        fontSize: 15,
+                        automaticLayout: true,
+                        fontFamily: '"JetBrains Mono", monospace',
+                        minimap: { enabled: false },
+                        scrollBeyondLastLine: false,
+                        smoothScrolling: true,
+                        padding: { top: 20 },
+                        lineNumbersMinChars: 3,
+                        cursorSmoothCaretAnimation: 'on',
+                        mouseWheelZoom: true,
+                        contextmenu: false,
+                        fixedOverflowWidgets: true,
+                      }}
+                    />
+                  )}
                 </Panel>
 
                 {/* Terminal Panel */}
@@ -1206,9 +1361,7 @@ export default function EditorPage() {
                 <header className="h-14 px-6 flex items-center justify-between bg-[#0d0f12] border-b border-white/5">
                   <div className="flex items-center gap-3">
                     <Monitor className="w-4 h-4 text-green" />
-                    <span className="text-[11px] font-black uppercase tracking-widest italic">
-                      Live Preview
-                    </span>
+                    <span className="text-[11px] font-black uppercase tracking-widest italic">Live Preview</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <RefreshCw
@@ -1248,7 +1401,6 @@ export default function EditorPage() {
         )}
         {aiChatVisible && !zenMode && (
           <Panel defaultSize={20} minSize={15} maxSize={30} className="bg-[#181818] flex flex-col border-l border-[#2b2b2b]">
-            {/* ... (Chat UI sama seperti sebelumnya, tidak berubah) ... */}
             <header className="h-[35px] flex items-center justify-between px-4 border-b border-[#2b2b2b]">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-[#4fc1ff]" />
